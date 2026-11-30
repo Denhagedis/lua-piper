@@ -27,11 +27,10 @@ sudo dnf install onnxruntime-devel espeak-ng-devel
 To install:
 ```bash
 ## Clone this repository
-git clone ...
+git clone https://github.com/ResTheBoy/lua-piper
 
 ## compile the c-shim for onnxruntime
-cd lua-piper/libs
-make
+cd lua-piper/libs && make
 ```
 
 Usage example:
