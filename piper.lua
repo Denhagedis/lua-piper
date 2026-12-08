@@ -3,12 +3,13 @@ local bit = require("bit")
 local espeak = require("espeak")
 
 ffi.cdef[[
-    typedef struct OrtSession OrtSession;
+    typedef struct PiperModel PiperModel;
     int piper_init(void);
-    OrtSession* piper_load_model(const char* model_path);
-    void piper_free_model(OrtSession* session);
-    float* piper_infer(OrtSession* session, const int64_t* phoneme_ids, int64_t num_ids,
-                       float noise_scale, float length_scale, float noise_w, int64_t* out_samples);
+    PiperModel* piper_load_model(const char* model_path);
+    void piper_free_model(PiperModel* model);
+    float* piper_infer(PiperModel* model, const int64_t* phoneme_ids, int64_t num_ids,
+                       float noise_scale, float length_scale, float noise_w,
+                       int64_t speaker_id, int64_t* out_samples);
     void piper_free_audio(float* ptr);
 
     #pragma pack(push, 1)
@@ -144,31 +145,12 @@ local function phonemes_to_ids(ipa_str, phoneme_id_map)
     return ids
 end
 
-local function encode_wav_bytes(float_ptr, count, sample_rate)
-    local data_bytes = count * 2
-    local header = ffi.new("wav_header_t", {
-        riff            = "RIFF",
-        file_size       = 36 + data_bytes,
-        wave            = "WAVE",
-        fmt             = "fmt ",
-        fmt_size        = 16,
-        audio_format    = 1,
-        num_channels    = 1,
-        sample_rate     = sample_rate,
-        byte_rate       = sample_rate * 2,
-        block_align     = 2,
-        bits_per_sample = 16,
-        data            = "data",
-        data_size       = data_bytes
-    })
-
-    local pcm = ffi.new("int16_t[?]", count)
-    for i = 0, count - 1 do
-        local s = math.max(-1.0, math.min(1.0, float_ptr[i]))
-        pcm[i] = math.floor(s * 32767)
-    end
-
-    return ffi.string(header, ffi.sizeof(header)) .. ffi.string(pcm, data_bytes)
+local function load_phonemize_filter(filter_path)
+    if not filter_path then return nil end
+    local chunk = assert(loadfile(filter_path))
+    local fn = chunk()
+    assert(type(fn) == "function", "Filter file must return a phonemize function: " .. filter_path)
+    return fn
 end
 
 -- Module & Model Class -------------------------------------------------------
@@ -177,37 +159,52 @@ local Piper = {}
 local PiperModel = {}
 PiperModel.__index = PiperModel
 
-function Piper.load(model_path, json_path)
-    json_path = json_path or (model_path .. ".json")
+-- opts.json_path: optional path to <model>.onnx.json
+-- opts.filter_path: optional path to a Lua file returning function(text, voice, config) -> list of phoneme/IPA strings
+function Piper.load(model_path, opts)
+    if type(opts) == "string" then
+        opts = { json_path = opts }
+    else
+        opts = opts or {}
+    end
+
+    local json_path = opts.json_path or (model_path .. ".json")
     local config = load_piper_config(json_path)
-    local raw_session = assert(ort_lib.piper_load_model(model_path), "Failed to load ONNX model: " .. model_path)
+    local filter_fn = load_phonemize_filter(opts.filter_path)
+    local raw_model = assert(ort_lib.piper_load_model(model_path), "Failed to load ONNX model: " .. model_path)
 
     local self = setmetatable({
-        session = ffi.gc(raw_session, ort_lib.piper_free_model),
-        config  = config
+        model     = ffi.gc(raw_model, ort_lib.piper_free_model),
+        config    = config,
+        filter_fn = filter_fn
     }, PiperModel)
 
     return self
 end
 
 function PiperModel:unload()
-    if self.session ~= nil then
-        ffi.gc(self.session, nil)
-        ort_lib.piper_free_model(self.session)
-        self.session = nil
+    if self.model ~= nil then
+        ffi.gc(self.model, nil)
+        ort_lib.piper_free_model(self.model)
+        self.model = nil
     end
 end
+
 function PiperModel:synthesize_wav_bytes(text, opts)
-    assert(self.session ~= nil, "Cannot synthesize: model has been unloaded")
+    assert(self.model ~= nil, "Cannot synthesize: model has been unloaded")
     opts = opts or {}
 
     local voice            = opts.voice or self.config.espeak_voice
+    local speaker_id       = opts.speaker_id or 0
     local noise_scale      = opts.noise_scale or self.config.noise_scale
     local length_scale     = opts.length_scale or self.config.length_scale
     local noise_w          = opts.noise_w or self.config.noise_w
     local sentence_silence = opts.sentence_silence or 0.2 -- seconds of silence between sentences
 
-    local sentences = espeak.phonemize(text, voice)
+    local sentences = self.filter_fn
+        and self.filter_fn(text, voice, self.config)
+        or espeak.phonemize(text, voice)
+
     local pcm_chunks = {}
     local total_samples = 0
     local silence_samples = math.floor(self.config.sample_rate * sentence_silence)
@@ -219,8 +216,9 @@ function PiperModel:synthesize_wav_bytes(text, opts)
         local out_samples = ffi.new("int64_t[1]")
 
         local audio_ptr = ort_lib.piper_infer(
-            self.session, c_ids, #id_list,
-            noise_scale, length_scale, noise_w, out_samples
+            self.model, c_ids, #id_list,
+            noise_scale, length_scale, noise_w,
+            speaker_id, out_samples
         )
         assert(audio_ptr ~= nil, "ONNX Runtime inference failed")
 

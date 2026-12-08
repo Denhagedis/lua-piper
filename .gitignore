@@ -1,2 +1,4 @@
 models
 *.so
+example.lua
+filter.lua

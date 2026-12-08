@@ -35,23 +35,81 @@ cd lua-piper/libs && make
 
 Usage example:
 ```lua
---example_inference.lua
-
 local piper = require("piper")
 
--- 1. Load model into memory (automatically reads .onnx.json if json_path is omitted)
-local tts = piper.load("./models/nl_BE-nathalie-medium.onnx")
+-- ============================================================================
+-- A. Single-speaker model using default eSpeak phonemization
+-- ============================================================================
+local single_model = piper.load("./models/en_US-lessac-medium.onnx")
 
--- 2. Save directly to disk
+single_model:save_wav("single_espeak.wav", "Hello! This uses eSpeak and ignores speaker_id.", {
+    voice = "en-us",
+    noise_scale = 0.667,
+    length_scale = 1.0,
+    noise_w = 0.8,
+    sentence_silence = 0.25
+})
 
-tts:save_wav("output.wav", "Goeiendag allemaal! Hoe gaat het met jullie?", { voice = "nl" })
+single_model:unload()
 
--- 3. Or get raw WAV bytes in memory (for HTTP responses, streaming, audio players, etc.)
-local wav_data = tts:synthesize_wav_bytes("Hallo wereld!")
-print("Generated WAV byte size:", #wav_data)
+-- ============================================================================
+-- B. Multi-speaker model using eSpeak + different speaker IDs
+-- ============================================================================
+local multi_model = piper.load("./models/en_US-libritts-high.onnx")
 
--- 4. Explicitly free model memory (also runs automatically on Lua garbage collection)
-tts:unload()
+-- Speaker 0
+multi_model:save_wav("multi_spk0_espeak.wav", "First sentence from speaker zero. Second sentence here.", {
+    speaker_id = 0,
+    sentence_silence = 0.2
+})
+
+-- Speaker 14 (e.g., another voice in the checkpoint)
+multi_model:save_wav("multi_spk14_espeak.wav", "Now switching to speaker fourteen.", {
+    speaker_id = 14
+})
+
+-- ============================================================================
+-- C. Multi-speaker model using a custom Lua filter instead of eSpeak
+-- ============================================================================
+local filtered_model = piper.load("./models/en_US-libritts-high.onnx", {
+    json_path = "./models/en_US-libritts-high.onnx.json",
+    filter_path = "./custom_filter.lua"
+})
+
+-- Get raw WAV bytes in memory instead of writing directly to disk
+local wav_bytes = filtered_model:synthesize_wav_bytes("Custom filter test. Another line.", {
+    speaker_id = 5,
+    length_scale = 1.1
+})
+
+local f = assert(io.open("multi_spk5_filter.wav", "wb"))
+f:write(wav_bytes)
+f:close()
+
+multi_model:unload()
+filtered_model:unload()
+```
+
+The format for the filter is as follows:
+```lua
+-- custom_filter.lua
+return function(text, voice, config) -- accept voice and config, even if you don't use them
+    -- Split roughly on sentence punctuation
+    local sentences = {}
+    for sentence in text:gmatch("[^%.!?]+") do
+        local trimmed = sentence:match("^%s*(.-)%s*$")
+        if trimmed ~= "" then
+            -- Do your phoneme mapping!
+            table.insert(sentences, trimmed:lower())
+        end
+    end
+
+    if #sentences == 0 and text ~= "" then
+        table.insert(sentences, text:lower())
+    end
+
+    return sentences
+end
 ```
 
 Injecting phonemes directly between `[[...]]` is also supported.
