@@ -145,11 +145,10 @@ local function phonemes_to_ids(ipa_str, phoneme_id_map)
     return ids
 end
 
-local function load_phonemize_filter(filter_path)
-    if not filter_path then return nil end
-    local chunk = assert(loadfile(filter_path))
-    local fn = chunk()
-    assert(type(fn) == "function", "Filter file must return a phonemize function: " .. filter_path)
+local function load_phonemize_filter(filter_func)
+    if not filter_func then return nil end
+    local fn = filter_func
+    assert(type(fn) == "function", "Filter must be a phonemize function")
     return fn
 end
 
@@ -170,7 +169,7 @@ function Piper.load(model_path, opts)
 
     local json_path = opts.json_path or (model_path .. ".json")
     local config = load_piper_config(json_path)
-    local filter_fn = load_phonemize_filter(opts.filter_path)
+    local filter_fn = load_phonemize_filter(opts.filter_func)
     local raw_model = assert(ort_lib.piper_load_model(model_path), "Failed to load ONNX model: " .. model_path)
 
     local self = setmetatable({
